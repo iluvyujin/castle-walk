@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>古堡走動 — Castle Walk</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#1a1410;font-family:"Noto Sans TC",system-ui,sans-serif;}
+  #app{position:fixed;inset:0;}
+  canvas{display:block;}
+  #hud{position:fixed;left:12px;top:12px;color:#fff;background:rgba(20,14,8,.62);padding:10px 14px;border-radius:10px;font-size:14px;line-height:1.55;pointer-events:none;max-width:min(86vw,380px);backdrop-filter:blur(4px);}
+  #hud b{font-size:16px;}
+  #place{position:fixed;left:50%;top:14px;transform:translateX(-50%);color:#ffe9c4;background:rgba(20,14,8,.55);padding:6px 16px;border-radius:999px;font-size:15px;letter-spacing:.2em;pointer-events:none;}
+  #cross{position:fixed;left:50%;top:50%;width:6px;height:6px;margin:-3px;border-radius:50%;background:rgba(255,255,255,.85);box-shadow:0 0 6px rgba(0,0,0,.7);pointer-events:none;display:none;}
+  #msg{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;color:#ffe9c4;background:rgba(16,11,7,.72);font-size:17px;text-align:center;padding:24px;cursor:pointer;z-index:5;line-height:1.7;}
+  #joy{position:fixed;left:22px;bottom:26px;width:118px;height:118px;border-radius:50%;border:2px solid rgba(255,255,255,.45);background:rgba(255,255,255,.08);display:none;touch-action:none;z-index:4;}
+  #stick{position:absolute;left:50%;top:50%;width:48px;height:48px;margin:-24px;border-radius:50%;background:rgba(255,233,196,.75);}
+  #jumpBtn{position:fixed;right:26px;bottom:38px;width:64px;height:64px;border-radius:50%;border:2px solid rgba(255,255,255,.45);background:rgba(255,255,255,.10);color:#fff;font-size:14px;display:none;z-index:4;touch-action:none;}
+</style>
+<script type="importmap">
+{"imports":{
+  "three":"./lib/three.module.js",
+  "three/addons/":"./lib/addons/"
+}}
+</script>
+</head>
+<body>
+<div id="app"></div>
+<div id="hud"><b>🏰 古堡走動（夜）</b><br>點擊畫面鎖定滑鼠 · WASD 移動 · Shift 加速<br>空白鍵跳躍 · <b>F 手電筒開關（預設開）</b> · Esc 釋放滑鼠<br>路線：小路 → 城門 → 庭院 → 大廳 → 樓梯 → 二樓房間；庭院南牆邊樓梯可上城牆步道</div>
+<div id="place">城堡小路</div>
+<div id="cross"></div>
+<div id="joy"><div id="stick"></div></div>
+<button id="jumpBtn">跳</button>
+<div id="msg">載入古堡中…</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+const msg = document.getElementById('msg');
+const placeEl = document.getElementById('place');
+const isTouch = matchMedia('(pointer:coarse)').matches;
+
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.setSize(innerWidth,innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+document.getElementById('app').appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x111a2a);
+scene.fog = new THREE.FogExp2(0x1a2438, 0.011);
+
+const camera = new THREE.PerspectiveCamera(68, innerWidth/innerHeight, 0.1, 500);
+
+scene.add(new THREE.HemisphereLight(0x5a6f96, 0x1c1a24, 0.5));
+const sun = new THREE.DirectionalLight(0xa9c2e8, 1.15); // moonlight
+sun.position.set(35, 55, -40);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048,2048);
+sun.shadow.camera.left=-45; sun.shadow.camera.right=45;
+sun.shadow.camera.top=45; sun.shadow.camera.bottom=-45;
+sun.shadow.camera.far=180; sun.shadow.bias=-0.0004;
+scene.add(sun);
+const fill = new THREE.DirectionalLight(0x7d90b8, 0.18);
+fill.position.set(-40,25,30); scene.add(fill);
+// Flashlight (F toggle, default ON) — follows view like a survival-horror torch
+const torch = new THREE.SpotLight(0xffe2b0, 60, 42, 0.46, 0.45, 1.6);
+torch.castShadow = false;
+scene.add(torch); scene.add(torch.target);
+let torchOn = true;
+addEventListener('keydown', e=>{ if(e.code==='KeyF'){ torchOn=!torchOn; torch.visible=torchOn; } });
+
+// Player state. Three coords: x=Blender x, y=Blender z, z=-Blender y.
+const EYE = 1.7, RADIUS = 0.38;
+const player = { pos:new THREE.Vector3(0, 1.2, 31), velY:0, yaw:0, pitch:-0.02, grounded:false };
+// yaw=0 faces -Z (toward castle gate from path). Optional debug view params.
+const q = new URLSearchParams(location.search);
+if (q.get('pos')) { const p=q.get('pos').split(',').map(Number); if(p.length===3) player.pos.set(p[0],p[1],p[2]); }
+if (q.get('yaw')) player.yaw = parseFloat(q.get('yaw'));
+if (q.get('pitch')) player.pitch = parseFloat(q.get('pitch'));
+if (q.get('shot')) { msg.style.display='none'; document.getElementById('hud').style.display='none'; }
+
+let ready=false, loadError=null;
+// Procedural Blender shader graphs don't export to glTF (several materials
+// arrive white), so remap known material names to canvas textures/colors.
+function makeTex(size, draw, rx=1, ry=1){
+  const c=document.createElement('canvas'); c.width=c.height=size;
+  draw(c.getContext('2d'), size);
+  const t=new THREE.CanvasTexture(c);
+  t.wrapS=t.wrapT=THREE.RepeatWrapping; t.repeat.set(rx,ry);
+  t.colorSpace=THREE.SRGBColorSpace; t.anisotropy=4;
+  return t;
+}
+const speckle=(ctx,s,n,cols,aMax=0.16)=>{ for(let i=0;i<n;i++){ ctx.fillStyle=cols[i%cols.length]; ctx.globalAlpha=Math.random()*aMax; ctx.fillRect(Math.random()*s,Math.random()*s,2+Math.random()*5,2+Math.random()*5);} ctx.globalAlpha=1; };
+const TEX={
+  stone: makeTex(256,(c,s)=>{ c.fillStyle='#23262c';c.fillRect(0,0,s,s);
+    const bh=32,bw=64; for(let y=0;y<s/bh;y++)for(let x=-1;x<s/bw+1;x++){ const ox=(y%2)*bw/2; const v=52+Math.random()*22;
+      c.fillStyle=`rgb(${v},${v+4},${v+11})`; c.fillRect(x*bw+ox+2,y*bh+2,bw-4,bh-4);} speckle(c,s,900,['#0e1013','#7c8594','#4a5058']); },3,3),
+  slate: makeTex(256,(c,s)=>{ c.fillStyle='#14171f';c.fillRect(0,0,s,s);
+    const bh=28,bw=42; for(let y=0;y<s/bh;y++)for(let x=-1;x<s/bw+1;x++){ const ox=(y%2)*bw/2; const v=26+Math.random()*16;
+      c.fillStyle=`rgb(${v},${v+3},${v+10})`; c.fillRect(x*bw+ox+1,y*bh+1,bw-2,bh-2);}
+    speckle(c,s,500,['#dfe8f2','#9fb2c8'],0.10); },3,3),
+  wood: makeTex(256,(c,s)=>{ c.fillStyle='#3a2313';c.fillRect(0,0,s,s);
+    for(let x=0;x<s;x+=42){ c.fillStyle=`rgb(${52+Math.random()*18},${32+Math.random()*10},${16+Math.random()*7})`; c.fillRect(x+1,0,40,s);}
+    c.strokeStyle='rgba(20,10,4,.55)'; for(let i=0;i<70;i++){ c.beginPath(); const x=Math.random()*s; c.moveTo(x,0); c.bezierCurveTo(x+4,s*.3,x-4,s*.6,x+2,s); c.stroke(); } },2,2),
+  checker: makeTex(256,(c,s)=>{ const n=2,cell=s/n; for(let y=0;y<n;y++)for(let x=0;x<n;x++){ c.fillStyle=(x+y)%2?'#14151a':'#c9ccd2'; c.fillRect(x*cell,y*cell,cell,cell);} speckle(c,s,350,['#5a5e66','#ffffff'],0.08); },7,7),
+  snow: makeTex(256,(c,s)=>{ c.fillStyle='#c7d3e4';c.fillRect(0,0,s,s); speckle(c,s,1200,['#ffffff','#93a7c2','#e8eff8'],0.20); },8,8),
+  rock: makeTex(256,(c,s)=>{ c.fillStyle='#4b5158';c.fillRect(0,0,s,s); speckle(c,s,1600,['#23272d','#d7e2ef','#6d757f'],0.22); },5,5),
+  green: makeTex(256,(c,s)=>{ c.fillStyle='#22301f';c.fillRect(0,0,s,s); c.fillStyle='rgba(190,170,110,.28)';
+    for(let y=16;y<s;y+=32)for(let x=16;x<s;x+=32){ c.save();c.translate(x,y);c.rotate(Math.PI/4);c.fillRect(-4,-4,8,8);c.restore(); } speckle(c,s,300,['#101a0e','#3c5234'],0.14); },3,2),
+  red: makeTex(256,(c,s)=>{ c.fillStyle='#57101e';c.fillRect(0,0,s,s); speckle(c,s,900,['#2c060e','#8c2438'],0.18); },2,2),
+};
+const MATMAP={
+  Mat_DarkStone:{map:TEX.stone,roughness:.95}, Mat_DarkStoneWet:{map:TEX.stone,color:0x9aa2ae,roughness:.6},
+  Mat_SlateSnow:{map:TEX.slate,roughness:.85}, Mat_DarkWood:{map:TEX.wood,roughness:.72},
+  Mat_MarbleChecker:{map:TEX.checker,roughness:.32}, Mat_Snow:{map:TEX.snow,roughness:.6},
+  Mat_SnowRock:{map:TEX.rock,roughness:.9}, Mat_Mountain:{color:0x2c3648,roughness:.95},
+  Mat_GreenWallpaper:{map:TEX.green,roughness:.9}, Mat_RedVelvet:{map:TEX.red,roughness:.92},
+};
+function remapMaterials(root){
+  root.traverse(o=>{ if(!o.isMesh) return;
+    const mats=Array.isArray(o.material)?o.material:[o.material];
+    const out=mats.map(m=>{ const spec=m&&MATMAP[m.name]; if(!spec) return m;
+      return new THREE.MeshStandardMaterial({map:spec.map||null,color:spec.color||0xffffff,roughness:spec.roughness??.9,metalness:0}); });
+    o.material=Array.isArray(o.material)?out:out[0];
+  });
+}
+// Candlelight pools inside (GLB carries no lights)
+for (const [x,y,z,i,d] of [[0,5.6,-5.6,34,20],[4.3,4.3,-5.6,20,14],[-4.2,4.9,-5,12,12],[0,4.6,-2.2,10,11],[2.5,7.7,-2.6,9,10],[0,5.6,11,16,16],[-4.4,7.6,-4.5,8,10]]){
+  const pl=new THREE.PointLight(0xffb45e,i,d,1.8); pl.position.set(x,y,z); scene.add(pl);
+}
+new GLTFLoader().load('castle.glb', g=>{
+  remapMaterials(g.scene);
+  g.scene.traverse(o=>{ if(o.isMesh){ o.castShadow=true; o.receiveShadow=true; }});
+  scene.add(g.scene); ready=true;
+  msg.innerHTML = isTouch ? '古堡載入完成<br>左下搖桿移動 · 右半邊拖曳看四周<br>點一下開始' : '古堡載入完成<br>點擊開始走動（滑鼠鎖定，Esc 離開）';
+}, undefined, e=>{ loadError=String(e&&e.message||e); msg.textContent='載入失敗：'+loadError+'（請用 http 伺服器開啟本頁，不要直接開 file://）'; });
+
+// ---- Ground height candidates (from build spec coordinates) ----
+function groundCandidates(x,z){
+  const c=[];
+  const r=Math.hypot(x,z);
+  // terrain / hill / plateau
+  if (r<=18) c.push(3); else if (r<27) c.push(3*(27-r)/9); else c.push(0);
+  // path corridor
+  if (Math.abs(x)<=2.4 && z>=11 && z<=35) c.push(Math.max(0.1, 3-(z-12)/22*2.85));
+  // hall floor
+  if (x>=-5.4&&x<=5.4&&z>=-9.4&&z<=-1.6) c.push(3.05);
+  // keep staircase (west wall): Blender y 2..8.7 -> three z -8.7..-2
+  if (x>=-5.35&&x<=-3.85&&z>=-8.75&&z<=-1.95){
+    const by=-z; c.push(3.05 + THREE.MathUtils.clamp((by-2)/6.7,0,1)*3.55);
+  }
+  // second floor (except stairwell)
+  if (x>=-5.4&&x<=5.4&&z>=-9.4&&z<=-1.6 && !(x<-3.8&&z>=-8.8&&z<=-1.9)) c.push(6.6);
+  // courtyard wall-walk stair (south wall): x -8.5..1.5, z 8.5..9.9
+  if (x>=-8.6&&x<=1.6&&z>=8.4&&z<=10.0) c.push(3 + THREE.MathUtils.clamp((x+8.5)/10,0,1)*7);
+  // wall-walk tops
+  if (Math.abs(Math.abs(x)-11)<=1.05 && Math.abs(z)<=12) c.push(10);
+  if (Math.abs(Math.abs(z)-11)<=1.05 && Math.abs(x)<=12) c.push(10);
+  // throne dais
+  if (Math.abs(x)<=1.7&&z>=-9.4&&z<=-8.1) c.push(3.3);
+  return c;
+}
+function groundHeight(x,z,feetY){
+  let best=-Infinity;
+  for (const h of groundCandidates(x,z)) if (h<=feetY+0.62 && h>best) best=h;
+  return best===-Infinity?0:best;
+}
+
+// ---- Colliders: AABBs [x1,x2,z1,z2,y1,y2] and circles [x,z,r,y1,y2] ----
+const BOXES=[
+ // curtain walls (front has gate gap x -1.6..1.6)
+ [-12,-1.6,10,12,3,10],[1.6,12,10,12,3,10],          // front z=11
+ [-12,12,-12,-10,3,10],                              // back
+ [-12,-10,-11,11,3,10],[10,12,-11,11,3,10],          // west/east
+ // gate doors opened inward (approx)
+ [-2.5,-1.55,9.0,11.0,3,7],[1.55,2.5,9.0,11.0,3,7],
+ // keep walls (front door gap x -1.1..1.1)
+ [-6.3,-1.1,-1.3,-0.7,3,10.4],[1.1,6.3,-1.3,-0.7,3,10.4],
+ [-6.3,6.3,-10.3,-9.7,3,10.4],
+ [-6.3,-5.7,-10,-1,3,10.4],[5.7,6.3,-10,-1,3,10.4],
+ // hall furniture
+ [-0.9,0.9,-7.95,-3.25,3,3.95],                     // long table
+ [-1.55,-0.95,-7.9,-3.3,3,3.55],[0.95,1.55,-7.9,-3.3,3,3.55], // benches
+ [-0.85,0.85,-9.4,-8.35,3.2,5.7],                   // throne
+ [4.65,5.7,-6.65,-4.55,3,6.6],                      // fireplace
+ [-4.02,-3.78,-8.0,-1.95,3,7.7],                    // stair handrail (gap at top)
+ [-3.92,-3.68,-8.0,-1.85,6.6,7.65],                 // stairwell railing (gap at top entry)
+ // second floor furniture
+ [3.35,5.25,-9.25,-7.15,6.6,7.45],                  // bed
+ [1.65,3.35,-3.15,-2.15,6.6,7.5],                   // desk
+ [4.95,5.5,-6.05,-3.95,6.6,8.7],                    // bookshelf
+ // wall-walk outer parapet rails (invisible safety)
+ [-12,12,11.55,12.05,10,11.1],[-12,12,-12.05,-11.55,10,11.1],
+ [-12.05,-11.55,-12,12,10,11.1],[11.55,12.05,-12,12,10,11.1],
+ // wall stair open-side rail
+ [-8.5,1.55,8.28,8.52,3,10.6],
+];
+const CIRCLES=[
+ [-11,11,2.3,3,15],[11,11,2.3,3,15],[-11,-11,2.3,3,15],[11,-11,2.3,3,15], // corner towers
+ [-2.6,11.6,1.15,3,11],[2.6,11.6,1.15,3,11],        // gate turrets
+ [0,-9.5,2.95,3,21],                                // central tower
+ [-3.6,-3.6,0.48,3,6.6],[3.6,-3.6,0.48,3,6.6],[-3.6,-6.2,0.48,3,6.6],[3.6,-6.2,0.48,3,6.6], // columns
+ [0,5,1.15,3,4.3],                                  // courtyard well
+ [-2.1,0.1,0.5,3,4.1],[2.1,0.1,0.5,3,4.1],          // barrels by keep door
+];
+function collide(p){
+  for (const [x1,x2,z1,z2,y1,y2] of BOXES){
+    if (p.y>=y2-0.42 || p.y+1.65<=y1) continue;
+    const cx=THREE.MathUtils.clamp(p.x,x1,x2), cz=THREE.MathUtils.clamp(p.z,z1,z2);
+    let dx=p.x-cx, dz=p.z-cz; const d2=dx*dx+dz*dz;
+    if (d2 < RADIUS*RADIUS){
+      if (d2<1e-6){ // center inside: push out smallest axis
+        const pens=[p.x-x1,x2-p.x,p.z-z1,z2-p.z]; const m=Math.min(...pens);
+        if(m===pens[0])p.x=x1-RADIUS; else if(m===pens[1])p.x=x2+RADIUS;
+        else if(m===pens[2])p.z=z1-RADIUS; else p.z=z2+RADIUS;
+      } else { const d=Math.sqrt(d2); p.x=cx+dx/d*RADIUS; p.z=cz+dz/d*RADIUS; }
+    }
+  }
+  for (const [x,z,r,y1,y2] of CIRCLES){
+    if (p.y>=y2-0.42 || p.y+1.65<=y1) continue;
+    let dx=p.x-x, dz=p.z-z; const rr=r+RADIUS, d2=dx*dx+dz*dz;
+    if (d2<rr*rr && d2>1e-6){ const d=Math.sqrt(d2); p.x=x+dx/d*rr; p.z=z+dz/d*rr; }
+  }
+}
+
+// ---- Input ----
+const keys={};
+addEventListener('keydown',e=>{keys[e.code]=true; if(e.code==='Space')e.preventDefault();});
+addEventListener('keyup',e=>keys[e.code]=false);
+let locked=false;
+msg.addEventListener('click',()=>{
+  if(!ready) return;
+  msg.style.display='none';
+  if(!isTouch) renderer.domElement.requestPointerLock();
+  else { document.getElementById('joy').style.display='block'; document.getElementById('jumpBtn').style.display='block'; }
+});
+document.addEventListener('pointerlockchange',()=>{
+  locked=document.pointerLockElement===renderer.domElement;
+  document.getElementById('cross').style.display=locked?'block':'none';
+  if(!locked && ready && !isTouch){ msg.style.display='flex'; msg.innerHTML='已暫停<br>點擊繼續走動'; }
+});
+addEventListener('mousemove',e=>{
+  if(!locked) return;
+  player.yaw -= e.movementX*0.0022;
+  player.pitch = THREE.MathUtils.clamp(player.pitch - e.movementY*0.0022, -1.35, 1.35);
+});
+// touch: joystick (left) + look drag (right half)
+const joyVec={x:0,y:0};
+const joy=document.getElementById('joy'), stick=document.getElementById('stick');
+let joyId=null, lookId=null, lookLast=null;
+addEventListener('touchstart',e=>{
+  for(const t of e.changedTouches){
+    const r=joy.getBoundingClientRect();
+    if (t.clientX>=r.left-20&&t.clientX<=r.right+20&&t.clientY>=r.top-20&&t.clientY<=r.bottom+20) joyId=t.identifier;
+    else if (t.clientX>innerWidth*0.4){ lookId=t.identifier; lookLast={x:t.clientX,y:t.clientY}; }
+  }
+},{passive:true});
+addEventListener('touchmove',e=>{
+  for(const t of e.changedTouches){
+    if(t.identifier===joyId){
+      const r=joy.getBoundingClientRect(), cx=r.left+r.width/2, cy=r.top+r.height/2;
+      let dx=(t.clientX-cx)/44, dy=(t.clientY-cy)/44;
+      const m=Math.hypot(dx,dy); if(m>1){dx/=m;dy/=m;}
+      joyVec.x=dx; joyVec.y=dy;
+      stick.style.transform=`translate(${dx*34}px,${dy*34}px)`;
+    } else if(t.identifier===lookId&&lookLast){
+      player.yaw -= (t.clientX-lookLast.x)*0.005;
+      player.pitch = THREE.MathUtils.clamp(player.pitch-(t.clientY-lookLast.y)*0.005,-1.35,1.35);
+      lookLast={x:t.clientX,y:t.clientY};
+    }
+  }
+},{passive:true});
+const endTouch=e=>{ for(const t of e.changedTouches){
+  if(t.identifier===joyId){joyId=null;joyVec.x=joyVec.y=0;stick.style.transform='';}
+  if(t.identifier===lookId){lookId=null;lookLast=null;}
+}};
+addEventListener('touchend',endTouch); addEventListener('touchcancel',endTouch);
+document.getElementById('jumpBtn').addEventListener('touchstart',e=>{e.preventDefault();keys['Space']=true;setTimeout(()=>keys['Space']=false,120);},{passive:false});
+
+function placeName(p){
+  if (p.y>9.4) return '城牆步道';
+  if (p.x>=-5.4&&p.x<=5.4&&p.z>=-9.4&&p.z<=-1.6) return p.y>5.6?'二樓房間':'大廳';
+  if (Math.abs(p.x)<=12&&Math.abs(p.z)<=12&&p.y<5) return '城堡庭院';
+  if (Math.abs(p.x)<=3&&p.z>10&&p.z<14) return '城門';
+  return '城堡小路';
+}
+
+const clock=new THREE.Clock();
+let frames=0;
+function tick(){
+  requestAnimationFrame(tick);
+  const dt=Math.min(clock.getDelta(),0.08);
+  const speed=(keys['ShiftLeft']||keys['ShiftRight'])?8.5:4.2;
+  let f=0,s=0;
+  if(keys['KeyW']||keys['ArrowUp'])f+=1; if(keys['KeyS']||keys['ArrowDown'])f-=1;
+  if(keys['KeyD']||keys['ArrowRight'])s+=1; if(keys['KeyA']||keys['ArrowLeft'])s-=1;
+  f+=-joyVec.y; s+=joyVec.x;
+  const m=Math.hypot(f,s); if(m>1){f/=m;s/=m;}
+  const sin=Math.sin(player.yaw), cos=Math.cos(player.yaw);
+  // forward = (-sin, -cos) in xz when yaw=0 faces -Z
+  player.pos.x += (-sin*f + cos*s)*speed*dt;
+  player.pos.z += (-cos*f - sin*s)*speed*dt;
+  player.pos.x=THREE.MathUtils.clamp(player.pos.x,-70,70);
+  player.pos.z=THREE.MathUtils.clamp(player.pos.z,-70,80);
+  collide(player.pos);
+  const g=groundHeight(player.pos.x,player.pos.z,player.pos.y);
+  if (keys['Space']&&player.grounded){ player.velY=4.6; player.grounded=false; }
+  player.velY-=13*dt;
+  player.pos.y+=player.velY*dt;
+  if (player.pos.y<=g){ player.pos.y=g; player.velY=0; player.grounded=true; }
+  else if (player.pos.y-g<0.02){ player.grounded=true; }
+  camera.position.set(player.pos.x,player.pos.y+EYE,player.pos.z);
+  camera.rotation.order='YXZ';
+  camera.rotation.y=player.yaw; camera.rotation.x=player.pitch;
+  if (torchOn){
+    const dir=new THREE.Vector3(); camera.getWorldDirection(dir);
+    torch.position.copy(camera.position).addScaledVector(dir,0.25);
+    torch.position.y-=0.12;
+    torch.target.position.copy(camera.position).addScaledVector(dir,18);
+  }
+  if((frames++&15)===0) placeEl.textContent=placeName(player.pos);
+  renderer.render(scene,camera);
+}
+tick();
+addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);});
+
+// debug/verification hooks
+window.__castle={ get ready(){return ready;}, get error(){return loadError;},
+  player, groundHeight,
+  teleport(x,y,z,yaw=0,pitch=0){player.pos.set(x,y,z);player.yaw=yaw;player.pitch=pitch;player.velY=0;} };
+</script>
+</body>
+</html>
